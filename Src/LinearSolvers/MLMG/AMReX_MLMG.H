@@ -111,6 +111,22 @@ public:
                 RT a_tol_rel, RT a_tol_abs);
 
     /**
+     * \brief Apply a fixed number of V-cycles, as a linear preconditioner.
+     *
+     * Unlike solve() with setFixedIter(), it computes no residual norms,
+     * tests no convergence, and evaluates no residual after the last
+     * cycle, so it does not wait on the device for them.  Geometric
+     * multigrid in full precision only (no hybrid or mixed precision).
+     *
+     * \param a_sol   Initial guess and result.
+     * \param a_rhs   Right-hand side.
+     * \param ncycles Number of V-cycles (at least one).
+     */
+    template <typename AMF>
+    void applyCycles (Vector<AMF*> const& a_sol, Vector<AMF const*> const& a_rhs,
+                      int ncycles = 1);
+
+    /**
      * \brief Populate gradient components of the converged solution.
      *
      * \param a_grad_sol Output gradient arrays (per level and direction) updated in place.
@@ -1270,6 +1286,36 @@ MLMGT<MF>::solve (const Vector<AMF*>& a_sol, const Vector<AMF const*>& a_rhs,
     ++solve_called;
 
     return composite_norminf;
+}
+
+template <typename MF>
+template <typename AMF>
+void
+MLMGT<MF>::applyCycles (const Vector<AMF*>& a_sol, const Vector<AMF const*>& a_rhs,
+                        int ncycles)
+{
+    BL_PROFILE("MLMG::applyCycles()");
+    AMREX_ALWAYS_ASSERT(ncycles >= 1);
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(linop.m_sp_linop == nullptr &&
+                                     multigrid_type == MultigridType::geometric,
+        "MLMG::applyCycles: geometric multigrid in full precision only");
+    prepareForSolve(a_sol, a_rhs);
+    computeMLResidual(finest_amr_lev);
+    for (int iter = 0; iter < ncycles; ++iter) {
+        if (iter > 0) { computeResidual(finest_amr_lev); }
+        oneIter(iter);
+    }
+    linop.postSolve(GetVecOfPtrs(sol));
+    IntVect ng_back = final_fill_bc ? IntVect(1) : IntVect(0);
+    if (linop.hasHiddenDimension()) {
+        ng_back[linop.hiddenDirection()] = 0;
+    }
+    for (int alev = 0; alev < namrlevs; ++alev) {
+        if (!sol_is_alias[alev]) {
+            LocalCopy(*a_sol[alev], sol[alev], 0, 0, ncomp, ng_back);
+        }
+    }
+    ++solve_called;
 }
 
 template <typename MF>
