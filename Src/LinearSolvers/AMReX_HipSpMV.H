@@ -34,7 +34,11 @@ public:
             BL_PROFILE("SpMV::HIP::preprocess");
 #if HIP_VERSION_MAJOR >= 7
             AMREX_ROCSPARSE_SAFE_CALL(rocsparse_create_spmv_descr(&m_spmv));
-            const rocsparse_spmv_alg alg = rocsparse_spmv_alg_csr_adaptive;
+            // The row-split algorithm needs no analysis of the sparsity
+            // pattern (AMReX#6297).  The adaptive one analyzes the matrix on
+            // the host, which costs far more than the few products a matrix
+            // that is reassembled every Newton iteration gets.
+            const rocsparse_spmv_alg alg = rocsparse_spmv_alg_csr_rowsplit;
             const rocsparse_operation op = rocsparse_operation_none;
             AMREX_ROCSPARSE_SAFE_CALL(
                 rocsparse_spmv_set_input(m_handle, m_spmv, rocsparse_spmv_input_alg,
@@ -69,17 +73,17 @@ public:
 #elif HIP_VERSION_MAJOR == 6
             AMREX_ROCSPARSE_SAFE_CALL(
                 rocsparse_spmv(m_handle, rocsparse_operation_none, alpha, m_mat, m_x,
-                               beta, m_y, data_type, rocsparse_spmv_alg_default,
+                               beta, m_y, data_type, rocsparse_spmv_alg_csr_stream,
                                rocsparse_spmv_stage_buffer_size, &m_buffer_size, nullptr));
             if (m_buffer_size) { m_buffer = The_Arena()->alloc(m_buffer_size); }
             AMREX_ROCSPARSE_SAFE_CALL(
                 rocsparse_spmv(m_handle, rocsparse_operation_none, alpha, m_mat, m_x,
-                               beta, m_y, data_type, rocsparse_spmv_alg_default,
+                               beta, m_y, data_type, rocsparse_spmv_alg_csr_stream,
                                rocsparse_spmv_stage_preprocess, &m_buffer_size, m_buffer));
 #else
             AMREX_ROCSPARSE_SAFE_CALL(
                 rocsparse_spmv(m_handle, rocsparse_operation_none, alpha, m_mat, m_x,
-                               beta, m_y, data_type, rocsparse_spmv_alg_default,
+                               beta, m_y, data_type, rocsparse_spmv_alg_csr_stream,
                                &m_buffer_size, nullptr));
             if (m_buffer_size) { m_buffer = The_Arena()->alloc(m_buffer_size); }
 #endif
@@ -117,12 +121,12 @@ public:
 #elif HIP_VERSION_MAJOR == 6
         AMREX_ROCSPARSE_SAFE_CALL(
             rocsparse_spmv(m_handle, rocsparse_operation_none, alpha, m_mat, m_x,
-                           beta, m_y, m_data_type, rocsparse_spmv_alg_default,
+                           beta, m_y, m_data_type, rocsparse_spmv_alg_csr_stream,
                            rocsparse_spmv_stage_compute, &m_buffer_size, m_buffer));
 #else
         AMREX_ROCSPARSE_SAFE_CALL(
             rocsparse_spmv(m_handle, rocsparse_operation_none, alpha, m_mat, m_x,
-                           beta, m_y, m_data_type, rocsparse_spmv_alg_default,
+                           beta, m_y, m_data_type, rocsparse_spmv_alg_csr_stream,
                            &m_buffer_size, m_buffer));
 #endif
         {
