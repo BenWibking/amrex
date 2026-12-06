@@ -8,6 +8,7 @@
 #include <AMReX_BLProfiler.H>
 #include <AMReX_Gpu.H>
 #include <AMReX_Scan.H>
+#include <AMReX_HipSpMV.H>
 
 #if defined(AMREX_USE_CUDA)
 #  include <cusparse.h>
@@ -19,6 +20,7 @@
 #endif
 
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <type_traits>
@@ -389,6 +391,12 @@ private:
     Long m_nnz = 0; //! total nnz including both diagonal and off-diagonal
     csr_type m_csr;             // unsplit form, empty once split
     local_csr_type m_csr_local; // diagonal block after the split
+
+#ifdef AMREX_USE_HIP
+    // Constructed on first SpMV after splitting. Move ownership together
+    // with the CSR arrays; every new matrix gets fresh rocSPARSE analysis.
+    mutable std::unique_ptr<detail::HipSpMVCache> m_hip_spmv;
+#endif
 
     mutable AlgVector<T,AllocT> m_diagonal;
 
@@ -916,6 +924,9 @@ SpMatrix<T,Allocator>::SpMatrix (AlgPartition partition, csr_type csr)
 template <typename T, template<typename> class Allocator>
 void SpMatrix<T,Allocator>::define (AlgPartition partition, int nnz_per_row)
 {
+#ifdef AMREX_USE_HIP
+    m_hip_spmv.reset();
+#endif
     m_partition = std::move(partition);
     m_row_begin = m_partition[ParallelContext::MyProcSub()];
     m_row_end = m_partition[ParallelContext::MyProcSub()+1];
@@ -928,6 +939,9 @@ void SpMatrix<T,Allocator>::define (AlgPartition partition, csr_type csr,
                                     CsrSorted is_sorted)
 {
     AMREX_ALWAYS_ASSERT(m_split == false);
+#ifdef AMREX_USE_HIP
+    m_hip_spmv.reset();
+#endif
 
     m_partition = std::move(partition);
     m_row_begin = m_partition[ParallelContext::MyProcSub()];
@@ -1315,25 +1329,37 @@ void SpMatrix<T,Allocator>::finishComm_mv (AlgVector<T,AllocT>& y)
 
     if ( ! m_comm_mv.recv_reqs.empty()) {
         Vector<MPI_Status> mpi_statuses(m_comm_mv.recv_reqs.size());
-        BL_MPI_REQUIRE(MPI_Waitall(int(m_comm_mv.recv_reqs.size()),
-                                   m_comm_mv.recv_reqs.data(),
-                                   mpi_statuses.data()));
+        {
+            BL_PROFILE("SpMatrix::finishComm_mv::recv_wait");
+            BL_MPI_REQUIRE(MPI_Waitall(int(m_comm_mv.recv_reqs.size()),
+                                       m_comm_mv.recv_reqs.data(),
+                                       mpi_statuses.data()));
+        }
     }
 
-    unpack_buffer_mv(y);
+    {
+        BL_PROFILE("SpMatrix::finishComm_mv::unpack");
+        unpack_buffer_mv(y);
+    }
 
     if ( ! m_comm_mv.send_reqs.empty()) {
         Vector<MPI_Status> mpi_statuses(m_comm_mv.send_reqs.size());
-        BL_MPI_REQUIRE(MPI_Waitall(int(m_comm_mv.send_reqs.size()),
-                                   m_comm_mv.send_reqs.data(),
-                                   mpi_statuses.data()));
+        {
+            BL_PROFILE("SpMatrix::finishComm_mv::send_wait");
+            BL_MPI_REQUIRE(MPI_Waitall(int(m_comm_mv.send_reqs.size()),
+                                       m_comm_mv.send_reqs.data(),
+                                       mpi_statuses.data()));
+        }
     }
 
-    Gpu::streamSynchronize();
-    The_Comms_Arena()->free(m_comm_mv.send_buffer);
-    The_Comms_Arena()->free(m_comm_mv.recv_buffer);
-    m_comm_mv.send_reqs.clear();
-    m_comm_mv.recv_reqs.clear();
+    {
+        BL_PROFILE("SpMatrix::finishComm_mv::cleanup");
+        Gpu::streamSynchronize();
+        The_Comms_Arena()->free(m_comm_mv.send_buffer);
+        The_Comms_Arena()->free(m_comm_mv.recv_buffer);
+        m_comm_mv.send_reqs.clear();
+        m_comm_mv.recv_reqs.clear();
+    }
 #endif
 }
 
