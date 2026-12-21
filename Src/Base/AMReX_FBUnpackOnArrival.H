@@ -13,6 +13,10 @@
  * on the current stream may still be running. Code that packs or unpacks on
  * another stream must first wait on the current stream and must not leave
  * work on the other stream behind.
+ *
+ * With `amrex.on_node_comms=1`, messages between ranks on the same node do not
+ * go through MPI, except for large ones (see AMReX_OnNodeComm.H). The unpack
+ * kernel reads them from the sender's buffer.
  */
 
 #ifdef AMREX_FB_UNPACK_ON_ARRIVAL
@@ -73,14 +77,16 @@ struct FBOnArrivalWarpRanges {
     static constexpr int max_ranges = 16;
     int begin[max_ranges] = {0};    // first warp of each range in the TagVector
     int prefix[max_ranges+1] = {0}; // prefix sum of the range sizes
+    char const* dbase[max_ranges] = {nullptr}; // buffer that the tags' poff refers to
     int n = 0;
 
     // Returns false if the table is full and the range cannot be merged.
-    bool add (int b, int nw) noexcept {
-        if (n > 0 && begin[n-1] + (prefix[n]-prefix[n-1]) == b) {
+    bool add (int b, int nw, char const* base) noexcept {
+        if (n > 0 && dbase[n-1] == base && begin[n-1] + (prefix[n]-prefix[n-1]) == b) {
             prefix[n] += nw;
         } else if (n < max_ranges) {
             begin[n] = b;
+            dbase[n] = base;
             prefix[n+1] = prefix[n] + nw;
             ++n;
         } else {
@@ -121,6 +127,8 @@ void fb_oa_unpack_ranges (TagVector<CommRecvBufTag<T>> const& tv,
         auto l_wid = int(g_tid / Gpu::Device::warp_size);
         if (l_wid >= nwarps) { return; }
         int ir = amrex::bisect(r.prefix, 0, r.n, l_wid);
+        F fr = f;
+        fr.dbase = r.dbase[ir];
         int g_wid = r.begin[ir] + (l_wid - r.prefix[ir]);
         int tag_id = amrex::bisect(d_nwarps, 0, ntags, g_wid);
         int b_wid = g_wid - d_nwarps[tag_id];
@@ -130,7 +138,7 @@ void fb_oa_unpack_ranges (TagVector<CommRecvBufTag<T>> const& tv,
         int lane = threadIdx.x % Gpu::Device::warp_size;
 #endif
         int icell = b_wid*Gpu::Device::warp_size + lane;
-        tagparfor_call_f(icell, d_tags[tag_id], f);
+        tagparfor_call_f(icell, d_tags[tag_id], fr);
     });
 }
 
@@ -241,8 +249,49 @@ FabArray<FAB>::FB_on_arrival_nowait (const FB& TheFB, int scomp, int ncomp, int 
     auto alloc = [] (std::size_t n) {
         return n > 0 ? static_cast<char*>(The_Comms_Arena()->alloc(n)) : nullptr;
     };
-    fbd->the_recv_data = alloc(e->rcv.nbytes);
-    fbd->the_send_data = alloc(e->snd.nbytes);
+
+    bool need_recv_buffer = true;
+    bool on_node_send = false;
+#ifdef AMREX_USE_ON_NODE_COMM
+    // The sender and the receiver must agree on this, so it cannot depend on
+    // properties of the local tags.
+    if (OnNodeComm::enabled() &&
+        (sumboundary ? amrex::HasAtomicAdd<value_type>::value
+                     : amrex::IsStoreAtomic<value_type>::value))
+    {
+        for (int j = 0; j < N_snds; ++j) {
+            on_node_send = on_node_send || OnNodeComm::useFor(e->snd.rank[j], e->snd.size[j]);
+        }
+        int n = 0;
+        for (int i = 0; i < N_rcvs; ++i) {
+            n += OnNodeComm::useFor(e->rcv.rank[i], e->rcv.size[i]);
+        }
+        fbd->has_on_node = on_node_send || n > 0;
+        if (fbd->has_on_node) { OnNodeComm::beginExchange(); }
+        if (n > 0) {
+            fbd->on_node_recvs.resize(N_rcvs, OnNodeComm::Message{.rank = -1, .seq = 0});
+            need_recv_buffer = false;
+            for (int i = 0; i < N_rcvs; ++i) {
+                if (e->rcv.size[i] == 0) { continue; }
+                if (OnNodeComm::useFor(e->rcv.rank[i], e->rcv.size[i])) {
+                    fbd->on_node_recvs[i] = OnNodeComm::postRecv(e->rcv.rank[i]);
+                } else {
+                    need_recv_buffer = true;
+                }
+            }
+        }
+    }
+#endif
+
+    if (need_recv_buffer) { fbd->the_recv_data = alloc(e->rcv.nbytes); }
+#ifdef AMREX_USE_ON_NODE_COMM
+    if (on_node_send) {
+        fbd->the_send_data = OnNodeComm::alloc(e->snd.nbytes);
+    } else
+#endif
+    {
+        fbd->the_send_data = alloc(e->snd.nbytes);
+    }
 
     MPI_Comm comm = ParallelContext::CommunicatorSub();
 
@@ -251,6 +300,9 @@ FabArray<FAB>::FB_on_arrival_nowait (const FB& TheFB, int scomp, int ncomp, int 
         fbd->recv_reqs.assign(N_rcvs, MPI_REQUEST_NULL);
         fbd->recv_stat.resize(N_rcvs);
         for (int i = 0; i < N_rcvs; ++i) {
+#ifdef AMREX_USE_ON_NODE_COMM
+            if (!fbd->on_node_recvs.empty() && fbd->on_node_recvs[i].seq > 0) { continue; }
+#endif
             if (e->rcv.size[i] > 0) {
                 const int rank = ParallelContext::global_to_local_rank(e->rcv.rank[i]);
                 fbd->recv_reqs[i] = ParallelDescriptor::Arecv
@@ -269,6 +321,13 @@ FabArray<FAB>::FB_on_arrival_nowait (const FB& TheFB, int scomp, int ncomp, int 
         BL_PROFILE("FB::post_sends");
         fbd->send_reqs.assign(N_snds, MPI_REQUEST_NULL);
         for (int j = 0; j < N_snds; ++j) {
+#ifdef AMREX_USE_ON_NODE_COMM
+            if (on_node_send && OnNodeComm::useFor(e->snd.rank[j], e->snd.size[j])) {
+                fbd->on_node_sends.push_back(OnNodeComm::postSend
+                    (e->snd.rank[j], fbd->the_send_data + e->snd.offset[j], e->snd.size[j]));
+                continue;
+            }
+#endif
             if (e->snd.size[j] > 0) {
                 const int rank = ParallelContext::global_to_local_rank(e->snd.rank[j]);
                 fbd->send_reqs[j] = ParallelDescriptor::Asend
@@ -277,6 +336,8 @@ FabArray<FAB>::FB_on_arrival_nowait (const FB& TheFB, int scomp, int ncomp, int 
             }
         }
     }
+
+    amrex::ignore_unused(on_node_send);
 
     if (N_rcvs > 0) { FillBoundary_test(); }
 
@@ -293,6 +354,82 @@ FabArray<FAB>::FB_on_arrival_nowait (const FB& TheFB, int scomp, int ncomp, int 
         if (N_rcvs > 0) { FillBoundary_test(); }
     }
 }
+
+#ifdef AMREX_USE_ON_NODE_COMM
+template <class FAB>
+template <typename F>
+void
+FabArray<FAB>::FB_on_node_unpack (F const& f, bool on_arrival)
+{
+    auto* e = fbd->oa_meta;
+    const auto N_rcvs = static_cast<int>(e->rcv.rank.size());
+    auto& msgs = fbd->on_node_recvs;
+
+    detail::FBOnArrivalWarpRanges ranges;
+    auto flush = [&] () {
+        if (ranges.n > 0) {
+            BL_PROFILE("FB::unpack");
+            detail::fb_oa_unpack_ranges(e->recv_tv, ranges, f);
+            ranges.n = 0;
+        }
+    };
+    auto add = [&] (int m, char const* base) {
+        const int b = e->rcv_warp_begin[m];
+        const int nw = e->rcv_warp_begin[m+1] - b;
+        if (nw > 0 && !ranges.add(b, nw, base)) {
+            flush();
+            ranges.add(b, nw, base);
+        }
+    };
+
+    Vector<int> waiting; // on-node messages that have not been posted
+    int n_mpi = 0;       // MPI messages that have not arrived
+    for (int m = 0; m < N_rcvs; ++m) {
+        if (msgs[m].seq > 0) {
+            waiting.push_back(m);
+        } else if (fbd->recv_reqs[m] == MPI_REQUEST_NULL) {
+            add(m, fbd->the_recv_data);
+        } else {
+            ++n_mpi;
+        }
+    }
+
+    BL_PROFILE("FB::on_node_wait");
+    Vector<int> indx(N_rcvs);
+    unsigned counter = 0;
+    // On-node messages are unpacked together, or with MPI messages that
+    // arrive before the last on-node message.
+    while (!waiting.empty() || n_mpi > 0) {
+        bool ready = false;
+        if (!waiting.empty()) {
+            std::erase_if(waiting, [&] (int m) {
+                char const* p = OnNodeComm::test(msgs[m], e->rcv.size[m]);
+                if (p == nullptr) { return false; }
+                add(m, p - e->rcv.offset[m]); // poff includes the offset
+                return true;
+            });
+            ready = waiting.empty();
+        }
+        if (n_mpi > 0) {
+            int completed = 0;
+            BL_MPI_REQUIRE(MPI_Testsome(N_rcvs, fbd->recv_reqs.data(), &completed, indx.data(),
+                                        fbd->recv_stat.data()));
+            if (completed != MPI_UNDEFINED && completed > 0) {
+                std::sort(indx.begin(), indx.begin()+completed);
+                for (int c = 0; c < completed; ++c) { add(indx[c], fbd->the_recv_data); }
+                n_mpi -= completed;
+                ready = true;
+            }
+        }
+        if (ready) {
+            if (on_arrival) { flush(); }
+        } else {
+            OnNodeComm::relax(counter);
+        }
+    }
+    flush();
+}
+#endif
 
 template <class FAB>
 template <typename BUF>
@@ -311,6 +448,12 @@ FabArray<FAB>::FB_on_arrival_finish ()
         const bool on_arrival = e->rcv.nbytes >=
             static_cast<std::size_t>(std::max(Long(0), FabArrayBase::m_fb_on_arrival_min_bytes));
         auto unpack = [&] (auto const& f) {
+#ifdef AMREX_USE_ON_NODE_COMM
+            if (!fbd->on_node_recvs.empty()) {
+                FB_on_node_unpack(f, on_arrival);
+                return;
+            }
+#endif
             if (!on_arrival) {
                 {
                     BL_PROFILE("FB::wait_recvs");
@@ -334,9 +477,9 @@ FabArray<FAB>::FB_on_arrival_finish ()
             auto add = [&] (int m) {
                 const int b = e->rcv_warp_begin[m];
                 const int nw = e->rcv_warp_begin[m+1] - b;
-                if (nw > 0 && !ranges.add(b, nw)) {
+                if (nw > 0 && !ranges.add(b, nw, fbd->the_recv_data)) {
                     flush();
-                    ranges.add(b, nw);
+                    ranges.add(b, nw, fbd->the_recv_data);
                 }
             };
             for (int m = 0; m < N_rcvs; ++m) {
@@ -382,6 +525,15 @@ FabArray<FAB>::FB_on_arrival_finish ()
         BL_PROFILE("FB::unpack_sync");
         Gpu::streamSynchronize();
     }
+#ifdef AMREX_USE_ON_NODE_COMM
+    // The messages still to be released are those read by the unpack kernels.
+    std::erase_if(fbd->on_node_recvs, [] (auto const& m) { return m.seq == 0; });
+    if (sync) {
+        for (auto const& m : fbd->on_node_recvs) { OnNodeComm::release(m); }
+    } else {
+        OnNodeComm::releaseAsync(fbd->on_node_recvs);
+    }
+#endif
     if (fbd->the_recv_data) {
         if (sync) {
             The_Comms_Arena()->free(fbd->the_recv_data);
@@ -396,6 +548,13 @@ FabArray<FAB>::FB_on_arrival_finish ()
         ParallelDescriptor::Waitall(fbd->send_reqs, stats);
     }
     // The pack kernel finished before the sends were posted.
+#ifdef AMREX_USE_ON_NODE_COMM
+    if (!fbd->on_node_sends.empty()) {
+        OnNodeComm::freeAfterRelease(fbd->the_send_data, fbd->on_node_sends);
+        fbd->the_send_data = nullptr;
+    }
+    if (fbd->has_on_node) { OnNodeComm::endExchange(); }
+#endif
     if (fbd->the_send_data) { The_Comms_Arena()->free(fbd->the_send_data); }
 
     fbd.reset();

@@ -164,6 +164,8 @@ foreach(D IN LISTS AMReX_SPACEDIM)
        AMReX_FabArrayCommI.H
        AMReX_FBI.H
        AMReX_FBUnpackOnArrival.H
+       AMReX_OnNodeComm.H
+       AMReX_OnNodeComm.cpp
        AMReX_PCI.H
        AMReX_FabArrayUtility.H
        AMReX_LayoutData.H

@@ -7,6 +7,7 @@
 #include <AMReX_BLFort.H>
 #include <AMReX_Utility.H>
 #include <AMReX_Random.H>
+#include <AMReX_OnNodeComm.H>
 #include <AMReX_Print.H>
 #include <AMReX_Arena.H>
 #include <AMReX_BLBackTrace.H>
@@ -707,6 +708,9 @@ amrex::Initialize (int& argc, char**& argv, bool build_parm_parse,
         AsyncOut::Initialize();
     }
     VectorGrowthStrategy::Initialize();
+    if (!initialization_by_init_minimal) {
+        OnNodeComm::Initialize();
+    }
 
 #ifdef AMREX_USE_FFT
     FFT::detail::Initialize();

@@ -2634,6 +2634,19 @@ by "amrex" in your :cpp:`inputs` file.
 |                            | communication. With fewer bytes, the messages are unpacked together   |             |                |
 |                            | after all of them have arrived.                                       |             |                |
 +----------------------------+-----------------------------------------------------------------------+-------------+----------------+
+| on_node_comms              | With GPU-aware MPI on NVIDIA and AMD GPUs, :cpp:`FillBoundary` and    | Bool        | 0              |
+|                            | :cpp:`SumBoundary` exchange data between ranks on the same node with  |             |                |
+|                            | GPU inter-process communication (IPC) instead of MPI. MPI is still    |             |                |
+|                            | used between nodes, and between ranks for which IPC does not work.    |             |                |
+|                            | This is experimental.                                                 |             |                |
++----------------------------+-----------------------------------------------------------------------+-------------+----------------+
+| on_node_comms_max_bytes    | With on_node_comms, messages between two ranks that are larger than   | Long        | 2097152        |
+|                            | this still use MPI. All ranks must use the same value.                |             |                |
++----------------------------+-----------------------------------------------------------------------+-------------+----------------+
+| on_node_comms_segment_size | With on_node_comms, send buffers are allocated outside of the main    | Long        | 67108864       |
+|                            | arena, in segments of at least this many bytes. The segments are not  |             |                |
+|                            | released until the end of the run.                                    |             |                |
++----------------------------+-----------------------------------------------------------------------+-------------+----------------+
 | abort_on_out_of_gpu_memory | If the size of free memory on the GPU is less than the size of a      | Bool        | 0              |
 |                            | requested allocation, AMReX will throw amrex::OutOfMemoryError with   |             |                |
 |                            | an error describing how much free memory there is and what was        |             |                |

@@ -19,6 +19,7 @@
 #include <AMReX_ccse-mpi.H>
 #include <AMReX_BLProfiler.H>
 #include <AMReX_Periodicity.H>
+#include <AMReX_OnNodeComm.H>
 #include <AMReX_Print.H>
 #include <AMReX_FabArrayBase.H>
 #include <AMReX_MFIter.H>
@@ -165,6 +166,12 @@ struct FBData {
     bool                deterministic = false;
 #ifdef AMREX_FB_UNPACK_ON_ARRIVAL
     FBOnArrivalMeta<FAB>* oa_meta = nullptr;
+#endif
+#ifdef AMREX_USE_ON_NODE_COMM
+    // On-node messages. See AMReX_OnNodeComm.H.
+    Vector<OnNodeComm::Message> on_node_recvs; // for all messages; seq is 0 if by MPI
+    Vector<OnNodeComm::Message> on_node_sends; // on-node messages only
+    bool                has_on_node = false;
 #endif
 };
 
@@ -1719,6 +1726,11 @@ public:
 
     template <typename BUF>
     void FB_on_arrival_finish ();
+#endif
+
+#ifdef AMREX_USE_ON_NODE_COMM
+    template <typename F>
+    void FB_on_node_unpack (F const& f, bool on_arrival);
 #endif
 
 #endif
