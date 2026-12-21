@@ -210,9 +210,13 @@ namespace {
         int all_ok = add_segment(segment_size);
         if (all_ok) {
             int const v = magic + myproc;
+            // Small copies from pageable memory can return before the data are on
+            // the device, so synchronize before the peers read them.
             all_ok = AMREX_HIP_OR_CUDA(
-                hipMemcpy(state->segments[0].p, &v, sizeof(int), hipMemcpyHostToDevice) == hipSuccess,
-                cudaMemcpy(state->segments[0].p, &v, sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess);
+                hipMemcpy(state->segments[0].p, &v, sizeof(int), hipMemcpyHostToDevice) == hipSuccess
+                    && hipStreamSynchronize(nullptr) == hipSuccess,
+                cudaMemcpy(state->segments[0].p, &v, sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess
+                    && cudaStreamSynchronize(nullptr) == cudaSuccess);
         }
         Vector<int> exported(nprocs);
         BL_MPI_REQUIRE(MPI_Allgather(&all_ok, 1, MPI_INT, exported.data(), 1, MPI_INT, state->comm));
